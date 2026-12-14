@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>位置と歩数の試験</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 12px; font-size: 16px; line-height: 1.5; }
+  button { font-size: 16px; padding: 12px 14px; margin: 4px 4px 4px 0; min-height: 44px; }
+  .row { margin: 10px 0; }
+  .big { font-size: 22px; font-weight: 700; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { border: 1px solid #ccc; padding: 4px 6px; text-align: left; font-size: 14px; }
+  pre { background: #f3f3f3; padding: 8px; font-size: 12px; max-height: 220px; overflow: auto; white-space: pre-wrap; }
+  .ok { color: #0a7a3d; } .ng { color: #b3261e; }
+</style>
+</head>
+<body>
+<h1 style="font-size:20px">位置と歩数の試験</h1>
+<p>記録はこのスマホの中だけに残ります。外へは送りません。</p>
+
+<div class="row">
+  <button id="start">1. 開始(位置と動きの許可)</button>
+  <button id="wake">2. 画面を消さない: 切</button>
+</div>
+
+<table>
+  <tr><th>使える機能</th><td id="support"></td></tr>
+  <tr><th>位置を受け取った回数</th><td><span id="nFix" class="big">0</span>(画面が見えている間 <span id="nFixVis">0</span> / 隠れている間 <span id="nFixHid">0</span>)</td></tr>
+  <tr><th>いまの誤差</th><td><span id="acc" class="big">-</span> m</td></tr>
+  <tr><th>歩いた距離(位置から)</th><td><span id="dist" class="big">0</span> m</td></tr>
+  <tr><th>歩数(動きから推定)</th><td><span id="steps" class="big">0</span> 歩(動きの通知 <span id="nMot">0</span> 回 / 隠れている間 <span id="nMotHid">0</span> 回)</td></tr>
+  <tr><th>画面が隠れた回数と合計</th><td><span id="nHide">0</span> 回、<span id="hidSec">0</span> 秒</td></tr>
+  <tr><th>位置が来なかった最長の間</th><td><span id="gap">0</span> 秒</td></tr>
+</table>
+
+<div class="row">
+  <div>カメラの地点に立ったら押す:</div>
+  <button class="mk">大橋通り</button><button class="mk">二丁目</button><button class="mk">一丁目</button><button class="mk">中央公園</button><button class="mk">壱番街</button>
+</div>
+<div class="row">
+  <div>数えた歩数を入れる(100 歩など): <input id="manual" type="number" inputmode="numeric" style="font-size:16px;width:90px"> <button id="mstep">記録</button></div>
+</div>
+<div class="row">
+  <button id="copy">結果を写す(コピー)</button>
+  <button id="save">ファイルに保存</button>
+  <button id="reset">消してやり直す</button>
+</div>
+<pre id="log"></pre>
+
+<script>
+const $ = id => document.getElementById(id);
+const KEY = 'pos-step-test-v1';
+let S = JSON.parse(localStorage.getItem(KEY) || 'null') || { rows: [], ua: navigator.userAgent };
+let nFix = 0, nFixVis = 0, nFixHid = 0, dist = 0, last = null, lastFixT = 0, maxGap = 0;
+let steps = 0, nMot = 0, nMotHid = 0, nHide = 0, hidMs = 0, hidAt = 0, lock = null, watchId = null;
+
+function t() { return new Date().toISOString(); }
+function add(kind, data) {
+  S.rows.push(Object.assign({ t: t(), kind, vis: document.visibilityState }, data || {}));
+  if (kind !== 'fix' || nFix % 5 === 0) localStorage.setItem(KEY, JSON.stringify(S));
+  if (kind !== 'fix') $('log').textContent = t().slice(11, 19) + ' ' + kind + ' ' + JSON.stringify(data || {}) + '\n' + $('log').textContent;
+}
+function hav(a, b) {
+  const R = 6371000, r = x => x * Math.PI / 180;
+  const dLa = r(b.lat - a.lat), dLo = r(b.lon - a.lon);
+  const h = Math.sin(dLa / 2) ** 2 + Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(dLo / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+function show() {
+  $('nFix').textContent = nFix; $('nFixVis').textContent = nFixVis; $('nFixHid').textContent = nFixHid;
+  $('dist').textContent = Math.round(dist); $('steps').textContent = steps;
+  $('nMot').textContent = nMot; $('nMotHid').textContent = nMotHid;
+  $('nHide').textContent = nHide; $('hidSec').textContent = Math.round(hidMs / 1000);
+  $('gap').textContent = Math.round(maxGap / 1000);
+}
+$('support').innerHTML = [
+  ['位置', 'geolocation' in navigator],
+  ['画面を消さない', 'wakeLock' in navigator],
+  ['動き', 'DeviceMotionEvent' in window],
+  ['安全な接続', window.isSecureContext]
+].map(([n, ok]) => `<span class="${ok ? 'ok' : 'ng'}">${n}: ${ok ? '可' : '不可'}</span>`).join(' / ');
+
+function onPos(p) {
+  const now = Date.now(), c = p.coords;
+  const cur = { lat: c.latitude, lon: c.longitude, acc: c.accuracy };
+  nFix++; (document.visibilityState === 'visible' ? nFixVis++ : nFixHid++);
+  if (lastFixT) maxGap = Math.max(maxGap, now - lastFixT);
+  lastFixT = now;
+  // 誤差 30m 以内の点どうしで、5m 以上動いたときだけ距離に足す(その場のゆれを数えない)
+  if (c.accuracy <= 30) { if (last) { const d = hav(last, cur); if (d >= 5) { dist += d; last = cur; } } else last = cur; }
+  $('acc').textContent = Math.round(c.accuracy);
+  add('fix', { lat: +c.latitude.toFixed(6), lon: +c.longitude.toFixed(6), acc: Math.round(c.accuracy), fixT: new Date(p.timestamp).toISOString() });
+  show();
+}
+// 歩数の推定: 加速度の大きさをならし、山を 1 歩と数える(0.3 秒より近い山は数えない)
+let avg = 9.8, above = false, lastStepT = 0;
+function onMotion(e) {
+  const a = e.accelerationIncludingGravity; if (!a || a.x === null) return;
+  nMot++; if (document.visibilityState !== 'visible') nMotHid++;
+  const m = Math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+  avg = avg * 0.98 + m * 0.02;
+  const d = m - avg, now = Date.now();
+  if (!above && d > 1.2 && now - lastStepT > 300) { above = true; steps++; lastStepT = now; if (steps % 10 === 0) show(); }
+  if (above && d < 0.3) above = false;
+}
+$('start').onclick = async () => {
+  if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+    try { add('motion-permission', { result: await DeviceMotionEvent.requestPermission() }); }
+    catch (err) { add('motion-permission', { error: String(err) }); }
+  }
+  window.addEventListener('devicemotion', onMotion);
+  if (watchId === null && 'geolocation' in navigator) {
+    watchId = navigator.geolocation.watchPosition(onPos, err => add('pos-error', { code: err.code, msg: err.message }),
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+  }
+  add('start', {});
+  $('start').textContent = '記録中';
+};
+async function setWake(on) {
+  try {
+    if (on) { lock = await navigator.wakeLock.request('screen'); lock.addEventListener('release', () => { add('wake-released', {}); $('wake').textContent = '2. 画面を消さない: 切'; lock = null; }); add('wake-on', {}); }
+    else if (lock) { await lock.release(); }
+  } catch (err) { add('wake-error', { msg: String(err) }); }
+  $('wake').textContent = '2. 画面を消さない: ' + (lock ? '入' : '切');
+}
+$('wake').onclick = () => setWake(!lock);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') { nHide++; hidAt = Date.now(); }
+  else if (hidAt) { hidMs += Date.now() - hidAt; hidAt = 0; }
+  add('visibility', { state: document.visibilityState, steps, nFix });
+  show();
+});
+document.querySelectorAll('.mk').forEach(b => b.onclick = () => {
+  add('marker', { name: b.textContent, lat: last && last.lat, lon: last && last.lon, acc: $('acc').textContent, steps, dist: Math.round(dist) });
+  b.style.background = '#cde';
+});
+$('mstep').onclick = () => add('manual-steps', { counted: +$('manual').value, estimated: steps, dist: Math.round(dist) });
+function summary() {
+  return JSON.stringify({ ua: S.ua, nFix, nFixVis, nFixHid, distM: Math.round(dist), steps, nMot, nMotHid, nHide,
+    hiddenSec: Math.round(hidMs / 1000), maxGapSec: Math.round(maxGap / 1000),
+    events: S.rows.filter(r => r.kind !== 'fix') }, null, 1);
+}
+$('copy').onclick = async () => { try { await navigator.clipboard.writeText(summary()); add('copied', {}); } catch (e) { $('log').textContent = summary(); } };
+$('save').onclick = () => {
+  localStorage.setItem(KEY, JSON.stringify(S));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(S)], { type: 'application/json' }));
+  a.download = 'pos-step-test-' + t().slice(0, 19).replace(/[:T]/g, '-') + '.json'; a.click();
+};
+$('reset').onclick = () => { localStorage.removeItem(KEY); location.reload(); };
+show();
+</script>
+</body>
+</html>
